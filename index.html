@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Hand Tracking Particles</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: sans-serif; }
+        canvas { display: block; }
+        video { 
+            position: absolute; 
+            top: 0; left: 0; 
+            width: 100px; height: auto; 
+            opacity: 0.3; /* Shows camera debug preview in corner */
+            pointer-events: none;
+            z-index: 10;
+        }
+        #status {
+            position: absolute;
+            top: 50%; left: 50%;
+            transform: translate(-50%, -50%);
+            color: #00ffcc;
+            font-size: 20px;
+            text-align: center;
+            pointer-events: none;
+            z-index: 20;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="status">Loading AI Model...</div>
+    
+    <!-- Hidden video element for MediaPipe to analyze -->
+    <video id="webcam" playsinline autoplay muted></video>
+
+    <script type="module">
+        import * as THREE from 'https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.module.js';
+        import { FilesetResolver, HandLandmarker } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0';
+
+        // --- CONFIGURATION ---
+        const PARTICLE_COUNT = 2000;
+        const SPEED = 0.08; // How fast particles chase your hand
+
+        // --- STATE ---
+        let handLandmarker = undefined;
+        let isWebcamRunning = false;
+        let targetPosition = new THREE.Vector3(0, 0, 0); // Where the hand is in 3D
+        let isHandDetected = false;
+
+        const statusDiv = document.getElementById("status");
+        const video = document.getElementById("webcam");
+
+        // --- 1. THREE.JS SETUP ---
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 100);
+        camera.position.z = 15;
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        document.body.appendChild(renderer.domElement);
+
+        // Particles
+        const geometry = new THREE.BufferGeometry();
+        const positions = new Float32Array(PARTICLE_COUNT * 3);
+        const velocities = []; // Store velocity for physics
+
+        for (let i = 0; i < PARTICLE_COUNT; i++) {
+            positions[i * 3] = (Math.random() - 0.5) * 30;
+            positions[i * 3 + 1] = (Math.random() - 0.5) * 30;
+            positions[i * 3 + 2] = (Math.random() - 0.5) * 30;
+            
+            velocities.push({
+                x: (Math.random() - 0.5) * 0.1,
+                y: (Math.random() - 0.5) * 0.1,
+                z: (Math.random() - 0.5) * 0.1
+            });
+        }
+        geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+
+        // Create texture
+        const getTexture = () => {
+            const canvas = document.createElement('canvas');
+            canvas.width = 32; canvas.height = 32;
+            const ctx = canvas.getContext('2d');
+            const grad = ctx.createRadialGradient(16, 16, 0, 16, 16, 16);
+            grad.addColorStop(0, 'white');
+            grad.addColorStop(1, 'transparent');
+            ctx.fillStyle = grad;
+            ctx.fillRect(0,0,32,32);
+            return new THREE.CanvasTexture(canvas);
+        };
+
+        const material = new THREE.PointsMaterial({
+            color: 0x00ffcc,
+            size: 0.3,
+            map: getTexture(),
+            transparent: true,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false
+        });
+
+        const particles = new THREE.Points(geometry, material);
+        scene.add(particles);
+
+
+        // --- 2. MEDIAPIPE AI SETUP ---
+        const createHandLandmarker = async () => {
+            const vision = await FilesetResolver.forVisionTasks(
+                "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0/wasm"
+            );
+            
+            handLandmarker = await HandLandmarker.createFromOptions(vision, {
+                baseOptions: {
+                    modelAssetPath: `https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task`,
+                    delegate: "GPU"
+                },
+                runningMode: "VIDEO",
+                numHands: 1
+            });
+            
+            statusDiv.innerText = "Accessing Camera...";
+            enableCam();
+        };
+
+        const enableCam = () => {
+            if (!handLandmarker) return;
+
+            // Mobile optimized constraints
+            const constraints = {
+                video: {
+                    facingMode: "user", // Front camera
+                    width: { ideal: 640 }, // Lower res is faster
+                    height: { ideal: 480 }
+                }
+            };
+
+            navigator.mediaDevices.getUserMedia(constraints).then((stream) => {
+                video.srcObject = stream;
+                video.addEventListener("loadeddata", () => {
+                    isWebcamRunning = true;
+                    statusDiv.style.display = 'none'; // Hide loading text
+                    predictWebcam();
+                });
+            }).catch(err => {
+                statusDiv.innerText = "Camera Access Denied or HTTPS needed.";
+                console.error(err);
+            });
+        };
+
+        // --- 3. DETECTION LOOP ---
+        let lastVideoTime = -1;
+        
+        async function predictWebcam() {
+            // Process frame only if changed
+            if (video.currentTime !== lastVideoTime) {
+                lastVideoTime = video.currentTime;
+                const startTimeMs = performance.now();
+                
+                if (handLandmarker) {
+                    const result = handLandmarker.detectForVideo(video, startTimeMs);
+                    
+                    if (result.landmarks && result.landmarks.length > 0) {
+                        isHandDetected = true;
+                        
+                        // Get Index Finger Tip (Landmark 8)
+                        const finger = result.landmarks[0][8]; 
+                        
+                        // Map 2D Video coords (0 to 1) to 3D Scene coords
+                        // Video X is mirrored (1 - x)
+                        const x = (1 - finger.x) * 2 - 1; 
+                        const y = -(finger.y * 2 - 1);
+                        
+                        // Project onto a plane in front of camera (Z=0 plane usually)
+                        // We scale by factor 10 to match scene size
+                        targetPosition.set(x * 12, y * 8, 0); 
+                    } else {
+                        isHandDetected = false;
+                    }
+                }
+            }
+            requestAnimationFrame(predictWebcam);
+        }
+
+
+        // --- 4. ANIMATION LOOP ---
+        const animate = () => {
+            requestAnimationFrame(animate);
+
+            const posArray = particles.geometry.attributes.position.array;
+
+            for(let i = 0; i < PARTICLE_COUNT; i++) {
+                const px = posArray[i*3];
+                const py = posArray[i*3+1];
+                const pz = posArray[i*3+2];
+
+                let vx = velocities[i].x;
+                let vy = velocities[i].y;
+                let vz = velocities[i].z;
+
+                if (isHandDetected) {
+                    // ATTRACTION LOGIC: Move towards hand
+                    const dx = targetPosition.x - px;
+                    const dy = targetPosition.y - py;
+                    const dz = targetPosition.z - pz;
+
+                    vx += dx * SPEED * 0.05;
+                    vy += dy * SPEED * 0.05;
+                    vz += dz * SPEED * 0.05;
+                    
+                    // Friction/Damping to stop them exploding
+                    vx *= 0.90;
+                    vy *= 0.90;
+                    vz *= 0.90;
+                    
+                    material.color.setHex(0xff0055); // Red/Pink when tracking
+                } else {
+                    // IDLE LOGIC: Float aimlessly
+                    material.color.setHex(0x00ffcc); // Cyan when idle
+                    vx += (Math.random() - 0.5) * 0.01;
+                    vy += (Math.random() - 0.5) * 0.01;
+                    vz += (Math.random() - 0.5) * 0.01;
+                    vx *= 0.95; vy *= 0.95; vz *= 0.95;
+                    
+                    // Gentle return to center if lost
+                    vx -= px * 0.001;
+                    vy -= py * 0.001;
+                    vz -= pz * 0.001;
+                }
+
+                // Update Position
+                posArray[i*3] += vx;
+                posArray[i*3+1] += vy;
+                posArray[i*3+2] += vz;
+
+                // Update Velocity store
+                velocities[i].x = vx;
+                velocities[i].y = vy;
+                velocities[i].z = vz;
+            }
+
+            particles.geometry.attributes.position.needsUpdate = true;
+            renderer.render(scene, camera);
+        };
+
+        // Resize handler
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        // Start Everything
+        createHandLandmarker();
+        animate();
+
+    </script>
+</body>
+</html>
